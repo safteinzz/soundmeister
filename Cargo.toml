@@ -1,0 +1,30 @@
+[package]
+name = "soundmeister"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.89"
+description = "master of your sound - a volume slider for everything that played, plays or will"
+authors = ["Pablo Antonio Hernández Hernández (safteinzz)"]
+license = "AGPL-3.0-only"
+readme = "README.md"
+repository = "https://github.com/safteinzz/soundmeister"
+keywords = ["pipewire", "wireplumber", "volume", "mixer", "audio"]
+categories = ["command-line-utilities", "multimedia::audio"]
+# crates.io loads the README's pictures from their raw URLs, never from the
+# package, so shipping them would only make every download bigger. demo/ is the
+# rig that renders them: needed to rebuild a picture, never to install.
+exclude = ["readme-assets/", "demo/"]
+
+# The programs soundmeister starts, for tools that ask what an install needs beside its libraries.
+[package.metadata]
+runs = ["pw-metadata", "bluetoothctl"]
+
+[dependencies]
+anyhow     = "1"                                       # errors, with the words the user reads
+clap       = { version = "4", features = ["derive"] }  # the command line
+colored    = "2"                                       # colour in the tables
+dirs       = "6"                                       # the config and state folders
+pulseaudio = "0.3"                                     # the PulseAudio protocol PipeWire serves, in pure Rust
+serde      = { version = "1", features = ["derive"] }  # presets and `--json`
+serde_json = "1"                                       # `--json`, and what WirePlumber stores
+toml       = "0.8"                                     # the presets file
