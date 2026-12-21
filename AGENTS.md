@@ -56,7 +56,7 @@
 - Untested: all that goes through sound server or WirePlumber's files (`pulse`, `silent`, `chosen`, every command's `run`), `balance.toml` and `presets.toml` on disk, `self` against crates.io. Those are checked by hand, within Hard rules.
 
 ## Overview
-`soundmeister`: Rust CLI, volume mixer for PipeWire that also reaches apps silent right now. Front ends are other projects that run it. Not published.
+`soundmeister`: Rust CLI, volume mixer for PipeWire that also reaches apps silent right now. Front ends are other projects that run it. On crates.io.
 Layout is `//!` atop `src/main.rs`.
 
 ## Self-repair
