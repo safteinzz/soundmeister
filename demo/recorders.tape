@@ -1,0 +1,37 @@
+# The still of the recorders: a call muted while a recorder goes on, then the
+# list with both.
+#
+#   cd demo && ./render.sh recorders
+
+Output "/tmp/soundmeister-recorders.mp4"
+
+Set Shell bash
+Set FontFamily "JetBrainsMono NF"
+Set Theme "Catppuccin Mocha"
+Set FontSize 15
+Set Width 1240
+Set Height 540
+Set Padding 20
+Set Framerate 24
+Set TypingSpeed 60ms
+
+Hide
+Type "./stage.sh up call >/dev/null 2>&1"
+Enter
+Sleep 9s
+# `exec`, so a stage that refuses to open takes the terminal with it: without it
+# the script exits, the outer shell survives, and every keystroke after this
+# lands in the real home.
+Type "exec ./stage.sh shell"
+Enter
+Sleep 1.5s
+Show
+
+Type "soundmeister mute rec:call"
+Enter
+Sleep 2s
+Type "soundmeister list"
+Enter
+Sleep 2s
+Screenshot ../readme-assets/recorders.png
+Sleep 500ms

@@ -2,19 +2,18 @@
 //!
 //! WirePlumber gives a stream its stored volume when the stream appears, and
 //! stores again whenever the volume changes while the stream exists. So a
-//! stream carrying the app's identity is opened without playing, changed and
-//! closed, and WirePlumber does the remembering itself.
+//! stream carrying the app's identity is opened without playing or recording,
+//! changed and closed, and WirePlumber does the remembering itself.
 
-use std::fs::File;
 use std::thread::sleep;
 use std::time::{Duration, Instant};
 
 use anyhow::{Result, bail};
-use pulseaudio::protocol::stream::StreamFlags;
-use pulseaudio::protocol::{ChannelMap, PlaybackStreamParams, SampleFormat, SampleSpec};
+use pulseaudio::protocol::{ChannelMap, SampleFormat, SampleSpec};
 
 use crate::balance::Balance;
-use crate::mixer::{OWN_STREAM, printable};
+use crate::files;
+use crate::mixer::{App, Kind, METER, OWN_STREAM};
 use crate::pulse::{self, Conn};
 use crate::stored::{self, Identity};
 use crate::volume;
@@ -43,103 +42,104 @@ pub struct Edit {
     pub mute: Option<bool>,
 }
 
-/// Stores `edit` for the app with this `identity`, and returns once
-/// WirePlumber's state file shows it. `channels` is how many WirePlumber
-/// stored for the app, and `balance` the one they are in, which a new volume keeps.
-pub fn change(
-    identity: &Identity,
+/// The stream opened to carry an app's identity.
+struct Carrier<'a> {
+    kind: Kind,
+    identity: &'a Identity,
+    /// The name `list` prints for the app.
+    shown: String,
+    index: u32,
     channels: usize,
-    balance: Option<&Balance>,
-    edit: Edit,
-) -> Result<()> {
-    let _alone = alone();
-    let channels: u8 = if channels == 1 { 1 } else { 2 };
-    let balance = balance.filter(|balance| balance.fits(usize::from(channels)));
+    /// The balance the app's channels are in, which a new volume keeps.
+    balance: Option<&'a Balance>,
+}
+
+/// Stores `edit` for `app`, which has this `identity` and no stream open, and
+/// returns once WirePlumber's state file shows it.
+pub fn change(app: &App, identity: &Identity, edit: Edit) -> Result<()> {
+    // Two never overlap: WirePlumber stores only the later of two values, and the
+    // earlier change would wait out its retries for one that never shows.
+    let _alone = files::alone("silent");
+    let kind = app.kind;
+    let channels: u8 = if app.stored_channels == 1 { 1 } else { 2 };
     // The client carries the name too, as an app's own streams inherit theirs from it.
     let client = if identity.prop == "application.name" {
         identity.value.as_str()
     } else {
         env!("CARGO_PKG_NAME")
     };
-    let mut conn = Conn::open_as(pulse::props(&[("application.name", client)]))?;
-    let stream = conn.open_stream(PlaybackStreamParams {
-        sample_spec: SampleSpec {
+    let mut conn = Conn::open_as(pulse::props(&[
+        ("application.name", client),
+        (OWN_STREAM, "true"),
+    ]))?;
+    let mut props = vec![
+        (identity.prop.as_str(), identity.value.as_str()),
+        ("media.name", "a volume change, no sound"),
+        (OWN_STREAM, "true"),
+    ];
+    if kind == Kind::Input {
+        // WirePlumber puts a Bluetooth headset in its call mode for a stream that records, unless it is a meter.
+        props.push((METER, "true"));
+    }
+    let stream = conn.open_corked(
+        kind,
+        SampleSpec {
             format: SampleFormat::S16Le,
             channels,
             sample_rate: 48000,
         },
-        channel_map: if channels == 1 {
+        if channels == 1 {
             ChannelMap::mono()
         } else {
             ChannelMap::stereo()
         },
-        props: pulse::props(&[
-            (identity.prop.as_str(), identity.value.as_str()),
-            ("media.name", "a volume change, nothing plays"),
-            (OWN_STREAM, "true"),
-        ]),
-        // Corked, so the stream exists and plays nothing.
-        flags: StreamFlags {
-            start_corked: true,
-            ..Default::default()
-        },
-        ..Default::default()
-    })?;
+        pulse::props(&props),
+    )?;
+    let carrier = Carrier {
+        kind,
+        identity,
+        shown: app.shown(),
+        index: stream.index,
+        channels: usize::from(channels),
+        balance: app
+            .stored_balance
+            .as_ref()
+            .filter(|balance| balance.fits(usize::from(channels))),
+    };
     sleep(SETTLE);
     if let Some(percent) = edit.volume
-        && lost_on_wireplumber(identity, percent)
+        && lost_on_wireplumber(&carrier, percent)
     {
         let aside = Edit {
             volume: Some(ASIDE),
             mute: None,
         };
-        if let Err(error) = store(
-            &mut conn,
-            stream.stream_index,
-            identity,
-            usize::from(channels),
-            balance,
-            aside,
-        ) {
-            let _ = conn.close_stream(stream.channel);
+        if let Err(error) = store(&mut conn, &carrier, aside) {
+            let _ = conn.close_stream(kind, &stream);
             return Err(error);
         }
     }
-    let outcome = store(
-        &mut conn,
-        stream.stream_index,
-        identity,
-        usize::from(channels),
-        balance,
-        edit,
-    );
+    let outcome = store(&mut conn, &carrier, edit);
     // The connection closes right after, which takes the stream with it either way.
-    let _ = conn.close_stream(stream.channel);
+    let _ = conn.close_stream(kind, &stream);
     outcome
 }
 
-fn store(
-    conn: &mut Conn,
-    index: u32,
-    identity: &Identity,
-    channels: usize,
-    balance: Option<&Balance>,
-    edit: Edit,
-) -> Result<()> {
+fn store(conn: &mut Conn, carrier: &Carrier<'_>, edit: Edit) -> Result<()> {
     for _ in 0..ATTEMPTS {
         if let Some(percent) = edit.volume {
-            let levels = match balance {
+            let levels = match carrier.balance {
                 Some(balance) => balance.at(volume::level_of(percent)),
-                None => volume::channels_at(percent, channels),
+                None => volume::channels_at(percent, carrier.channels),
             };
-            conn.set_sink_input_volume(index, levels)?;
+            conn.set_stream_volume(carrier.kind, carrier.index, levels)?;
         }
         if let Some(mute) = edit.mute {
-            conn.set_sink_input_mute(index, mute)?;
+            conn.set_stream_mute(carrier.kind, carrier.index, mute)?;
         }
         let deadline = Instant::now() + STORE_WAIT;
         while Instant::now() < deadline {
-            if is_stored(identity, edit) {
+            if is_stored(carrier, edit) {
                 return Ok(());
             }
             sleep(POLL);
@@ -147,31 +147,17 @@ fn store(
     }
     bail!(
         "WirePlumber did not store the change for `{}`: is `wireplumber` running?",
-        printable(&identity.value)
+        carrier.shown
     )
 }
 
-/// Held for the whole of a silent change, so two never overlap: WirePlumber
-/// stores only the later of two values, and the earlier change would wait out
-/// its retries for one that never shows. `None` where there is no folder for
-/// the lock, which is no reason to refuse the change.
-fn alone() -> Option<File> {
-    let path = dirs::state_dir()?
-        .join(env!("CARGO_PKG_NAME"))
-        .join("silent.lock");
-    std::fs::create_dir_all(path.parent()?).ok()?;
-    let held = File::create(path).ok()?;
-    held.lock().ok()?;
-    Some(held)
-}
-
 /// Whether WirePlumber would take `percent` for the level it already stores
-/// for `identity`, and so store nothing.
-fn lost_on_wireplumber(identity: &Identity, percent: u32) -> bool {
+/// for the app, and so store nothing.
+fn lost_on_wireplumber(carrier: &Carrier<'_>, percent: u32) -> bool {
     // What its `numbersEqualRounded(a, b, 4)` compares: the gain cut off after four decimals.
     let cut = |gain: f64| (gain * 1e4).trunc();
-    stored::playback().iter().any(|entry| {
-        entry.identity == *identity
+    stored::streams(carrier.kind).iter().any(|entry| {
+        entry.identity == *carrier.identity
             && entry.volume != Some(percent)
             && entry
                 .gain
@@ -179,9 +165,9 @@ fn lost_on_wireplumber(identity: &Identity, percent: u32) -> bool {
     })
 }
 
-fn is_stored(identity: &Identity, edit: Edit) -> bool {
-    stored::playback().iter().any(|entry| {
-        entry.identity == *identity
+fn is_stored(carrier: &Carrier<'_>, edit: Edit) -> bool {
+    stored::streams(carrier.kind).iter().any(|entry| {
+        entry.identity == *carrier.identity
             && edit
                 .volume
                 .is_none_or(|percent| entry.volume == Some(percent))

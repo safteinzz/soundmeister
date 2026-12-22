@@ -62,8 +62,17 @@ impl Presets {
         Ok(Presets { path, by_name })
     }
 
+    /// Changes the presets on disk. One program does this at a time: two would
+    /// each write back a file without what the other had just changed.
+    pub fn change(edit: impl FnOnce(&mut Presets) -> Result<()>) -> Result<()> {
+        let _alone = files::alone("presets");
+        let mut presets = Presets::load()?;
+        edit(&mut presets)?;
+        presets.save()
+    }
+
     /// Writes every preset back.
-    pub fn save(&self) -> Result<()> {
+    fn save(&self) -> Result<()> {
         let unwritable = || {
             anyhow!(
                 "`{}` cannot be written: check the folder's permissions",

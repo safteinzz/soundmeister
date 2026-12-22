@@ -1,5 +1,5 @@
 //! soundmeister: a volume mixer for PipeWire on the command line, which also
-//! reaches apps that are silent right now.
+//! reaches apps that are silent right now, and each app that records.
 //!
 //! This file is the clap `Cmd` enum and the dispatch match. What can be run is
 //! `soundmeister --help`, which renders from the manifest, the doc comments
@@ -44,18 +44,23 @@ use volume::Changes;
 /// What no single command owns, then what a script can expect, then where to look next.
 const AFTER: &str = concat!(
     "\
-A <TARGET>, <DEVICE>, <APP> or <OUTPUT> is a name `list` prints, or any part of one that
+A <TARGET>, <DEVICE> or <APP> is a name `list` prints, or any part of one that
 fits a single thing: `radio`, `headset`. `out` and `in` are the default output and input,
-and `out:`, `in:` or `app:` before a name says which kind when two share it.
+and `out:`, `in:` or `app:` before a name says which kind when two share it. `rec:` before a
+name is a recorder, an app as it records: `mute rec:call` stops it hearing you, where
+`mute call` stops you hearing it.
 
 In `list`, ● is the default and `muted` is muted. A device not connected is `waiting` if
-you chose it, so it takes over on connecting, else `away`. `levelled` is one whose kept
-balance another program put at one level, which `rebalance` undoes. An app is `playing`,
-`paused` (a stream open, stopped) or `silent`: no stream, yet `set` and `mute` reach it.
+you chose it, so it takes over on connecting, else `away`. `balance 90:100` is how loud
+each channel of a device is next to the loudest, shown when they differ. `levelled` is a
+device whose balance another program undid, which `rebalance` puts back. An app is `playing`
+and a recorder `recording`, or either is `paused` (a stream open, stopped) or `silent`:
+no stream, yet `set` and `mute` reach it.
 
 Output is written for people, and `list --json` and `preset --json` print it for a
 script with fixed field and state names. A device's `name` and an app's `id` from there
-are taken whole, never in part, so `out:<name>` and `app:<id>` reach that one thing only.
+are taken whole, never in part, so `out:<name>`, `app:<id>` and `rec:<id>` reach that one
+thing only.
 Errors go to stderr and the exit code is non-zero. Nothing prompts but `self update`,
 which `-y` answers, every command that changes something takes `--dry-run`, and `set`,
 `default` and `move` change one thing a call because each call carries one value.
@@ -68,10 +73,10 @@ Run `soundmeister <command> --help` for a command's details.",
 
 /// What `set --help` says about the channels of a device.
 const BALANCE: &str = "\
-A device's volume is that of its loudest channel, and `list` names each channel where
-they differ. That balance is kept: one volume moves the channels together, each as loud
-next to the loudest as before, and a volume for each channel sets a new balance, or none
-when they are the same.";
+A device's volume is that of its loudest channel, and its balance is how loud each
+channel is next to that one, which is always 100: `90:100` has the left at 90% of the
+right, at any volume, and `45:50` is the same balance. It is kept, so one volume moves
+the channels together, and a volume for each channel sets a new balance too.";
 
 /// `-V` stays a bare version string for scripts, while `--version` adds the
 /// license, where it lives and who contributed. Every field comes from the
@@ -102,23 +107,23 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Cmd {
-    /// Show every output, input and app with its volume, silent apps included
+    /// Show every output, input, app and recorder with its volume, silent ones included
     ///   --json                       print it for a script instead of a person
     #[command(verbatim_doc_comment)]
     List {
-        /// An object with `outputs`, `inputs` and `apps`. A device has `name`, `label`, `volume`, `muted`, `default`, `chosen`, `connected`, `levelled` and `channels`, each a `name` and a `volume`, and an app has `id`, `name`, `state`, `volume`, `muted`, `output`, with `volume` and `output` null where there is none
+        /// An object with `outputs`, `inputs`, `apps` and `recorders`. A device has `name`, `label`, `volume`, `muted`, `default`, `chosen`, `connected`, `levelled` and `channels`, each a `name`, a `volume` and a `balance`, which is how loud it is next to the loudest at 100, and an app has `id`, `name`, `state`, `volume`, `muted`, `output` and `output_name`, the `label` and `name` of the output it plays on, with null for a volume or an output it does not have. A recorder is as an app, with `input` for `output`
         #[arg(long)]
         json: bool,
     },
 
-    /// Set the volume of an app, an output or an input  <TARGET> <VOLUME>
+    /// Set the volume of an app, a recorder, an output or an input  <TARGET> <VOLUME>
     ///   soundmeister set radio 30    an app by its name in `list`, playing or silent
-    ///   soundmeister set out 54,60   the default output, a volume for each channel
+    ///   soundmeister set out 90:100  the default output, left at 90% of right
     #[command(verbatim_doc_comment, after_help = BALANCE)]
     Set {
-        /// A name `list` prints or part of one, `out` or `in` for a default, or a name after `out:`, `in:` or `app:`
+        /// A name `list` prints or part of one, `out` or `in` for a default, or a name after `out:`, `in:`, `app:` or `rec:`
         target: String,
-        /// `30` or `30%` to go there, `+5` or `-5` to step from where it is, within 0 to 150. For an output or input, `54,60` gives each channel its own, in the order `list --json` names them, and `+0` leaves a channel as it is
+        /// `30` or `30%` to go there, `+5` or `-5` to step from where it is, within 0 to 150. For an output or input, `90:100` sets its balance and `54,60` the volume of each channel, in the order `list --json` names them, and `+0` leaves a channel as it is
         #[arg(allow_hyphen_values = true)]
         volume: Changes,
         /// Print what would change and change nothing
@@ -126,11 +131,11 @@ enum Cmd {
         dry_run: bool,
     },
 
-    /// Mute apps, outputs or inputs  <TARGET>...
+    /// Mute apps, recorders, outputs or inputs  <TARGET>...
     ///   --dry-run                    print what would change and change nothing
     #[command(verbatim_doc_comment)]
     Mute {
-        /// Names `list` prints or parts of them, `out` or `in` for a default, or a name after `out:`, `in:` or `app:`
+        /// Names `list` prints or parts of them, `out` or `in` for a default, or a name after `out:`, `in:`, `app:` or `rec:`
         #[arg(required = true, value_name = "TARGET")]
         targets: Vec<String>,
         /// Print what would change and change nothing
@@ -138,11 +143,11 @@ enum Cmd {
         dry_run: bool,
     },
 
-    /// Unmute apps, outputs or inputs  <TARGET>...
+    /// Unmute apps, recorders, outputs or inputs  <TARGET>...
     ///   --dry-run                    print what would change and change nothing
     #[command(verbatim_doc_comment)]
     Unmute {
-        /// Names `list` prints or parts of them, `out` or `in` for a default, or a name after `out:`, `in:` or `app:`
+        /// Names `list` prints or parts of them, `out` or `in` for a default, or a name after `out:`, `in:`, `app:` or `rec:`
         #[arg(required = true, value_name = "TARGET")]
         targets: Vec<String>,
         /// Print what would change and change nothing
@@ -173,14 +178,15 @@ enum Cmd {
         dry_run: bool,
     },
 
-    /// Move an app that has a stream open to another output  <APP> <OUTPUT>
-    ///   --dry-run                    print what would change and change nothing
+    /// Move a running app to another output, or a recorder to another input  <APP> <DEVICE>
+    ///   soundmeister move radio tv   it plays there from now on
+    ///   soundmeister move radio out  it follows the default output again
     #[command(verbatim_doc_comment)]
     Move {
-        /// A `playing` or `paused` app by a name `list` prints or part of one
+        /// An app or recorder that is not `silent`, by a name `list` prints or part of one
         app: String,
-        /// The output by a name `list` prints or part of one, and moved to the default output, by `out` or by name, the app follows the default again
-        output: String,
+        /// An output for an app, an input for a recorder, by a name `list` prints or part of one, and moved to the default, by `out` or `in` or by name, it follows the default again
+        device: String,
         /// Print what would change and change nothing
         #[arg(long)]
         dry_run: bool,
@@ -223,16 +229,16 @@ fn main() -> ExitCode {
             target,
             volume,
             dry_run,
-        } => commands::set::run(&target, &volume.0, dry_run),
+        } => commands::set::run(&target, &volume, dry_run),
         Cmd::Rebalance { dry_run } => commands::rebalance::run(dry_run),
         Cmd::Mute { targets, dry_run } => commands::mute::run(&targets, true, dry_run),
         Cmd::Unmute { targets, dry_run } => commands::mute::run(&targets, false, dry_run),
         Cmd::Default { device, dry_run } => commands::default::run(&device, dry_run),
         Cmd::Move {
             app,
-            output,
+            device,
             dry_run,
-        } => commands::move_app::run(&app, &output, dry_run),
+        } => commands::move_app::run(&app, &device, dry_run),
         Cmd::Preset(args) => commands::preset::run(args),
         Cmd::Wait { timeout } => commands::wait::run(timeout),
         // It answers with exit codes of its own, and prints its own complaints.

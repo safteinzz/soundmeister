@@ -10,6 +10,7 @@ use std::path::PathBuf;
 use serde_json::Value;
 
 use crate::balance::Balance;
+use crate::mixer::Kind;
 use crate::volume;
 
 /// The one role WirePlumber files a stream under, whatever app plays it.
@@ -30,8 +31,14 @@ const IDENTITY_PROPS: [&str; 4] = [
 /// `application.name`, and a stream opened here always carries one.
 const OPENABLE: usize = 2;
 
-/// The class WirePlumber files playback streams under.
-const PLAYBACK: &str = "Output/Audio";
+/// The class WirePlumber files the streams that play under, or for
+/// `Kind::Input` the ones that record.
+fn class(kind: Kind) -> &'static str {
+    match kind {
+        Kind::Output => "Output/Audio",
+        Kind::Input => "Input/Audio",
+    }
+}
 
 /// What tells one app's streams from another's: a property and its value.
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
@@ -72,7 +79,8 @@ impl Identity {
     }
 }
 
-/// One playback identity as WirePlumber stores it.
+/// One identity as WirePlumber stores it, for the streams that play or the
+/// ones that record: an app that does both has one of each.
 #[derive(Debug)]
 pub struct Stored {
     pub identity: Identity,
@@ -86,13 +94,14 @@ pub struct Stored {
     pub balance: Option<Balance>,
 }
 
-/// Every playback identity WirePlumber remembers. Empty when it keeps no file.
-pub fn playback() -> Vec<Stored> {
+/// Every identity WirePlumber remembers for streams that play, or for
+/// `Kind::Input` ones that record. Empty when it keeps no file.
+pub fn streams(kind: Kind) -> Vec<Stored> {
     let Some(path) = state_file("stream-properties") else {
         return Vec::new();
     };
     std::fs::read_to_string(path)
-        .map(|text| text.lines().filter_map(stored).collect())
+        .map(|text| text.lines().filter_map(|line| stored(line, kind)).collect())
         .unwrap_or_default()
 }
 
@@ -101,13 +110,13 @@ pub fn state_file(name: &str) -> Option<PathBuf> {
     Some(dirs::state_dir()?.join("wireplumber").join(name))
 }
 
-fn stored(line: &str) -> Option<Stored> {
+fn stored(line: &str, kind: Kind) -> Option<Stored> {
     let (key, value) = line.split_once('=')?;
     // WirePlumber writes ` `, `=`, `[` and `]` in a key as `\s`, `\e`, `\o` and `\c`.
     let key = unescaped(key, &[('s', ' '), ('e', '='), ('o', '['), ('c', ']')]);
     let mut parts = key.splitn(3, ':');
-    let (class, prop, name) = (parts.next()?, parts.next()?, parts.next()?);
-    if class != PLAYBACK {
+    let (filed, prop, name) = (parts.next()?, parts.next()?, parts.next()?);
+    if filed != class(kind) {
         return None;
     }
     // GLib's key files write a leading space and control characters in a value as these.
@@ -176,7 +185,8 @@ mod tests {
 
     /// What `line` is read as, which has to be a playback identity.
     fn read(line: &str) -> Stored {
-        stored(line).unwrap_or_else(|| panic!("`{line}` was not read as a playback identity"))
+        stored(line, Kind::Output)
+            .unwrap_or_else(|| panic!("`{line}` was not read as a playback identity"))
     }
 
     #[test]
@@ -327,7 +337,7 @@ mod tests {
             of_a_device.as_str(),
         ] {
             assert!(
-                stored(other).is_none(),
+                stored(other, Kind::Output).is_none(),
                 "`{other}` was read as a playback identity"
             );
         }

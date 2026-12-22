@@ -1,5 +1,6 @@
 //! Writing one of this program's own files.
 
+use std::fs::File;
 use std::io;
 use std::path::{Path, PathBuf};
 
@@ -20,6 +21,19 @@ pub fn write_whole(path: &Path, text: &str) -> io::Result<()> {
     temp.push(".tmp");
     std::fs::write(&temp, text)?;
     std::fs::rename(&temp, &file)
+}
+
+/// Held for as long as what it returns lives: another program asking for the
+/// same `name` waits until then. `None` where there is no folder for the lock,
+/// which is no reason to refuse a change.
+pub fn alone(name: &str) -> Option<File> {
+    let path = dirs::state_dir()?
+        .join(env!("CARGO_PKG_NAME"))
+        .join(format!("{name}.lock"));
+    std::fs::create_dir_all(path.parent()?).ok()?;
+    let held = File::create(path).ok()?;
+    held.lock().ok()?;
+    Some(held)
 }
 
 /// The file `path` leads to: itself, or the one the link there points to.

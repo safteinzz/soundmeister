@@ -44,25 +44,22 @@ pub fn run(targets: &[String], mute: bool, dry_run: bool) -> Result<()> {
                             volume: None,
                             mute: Some(mute),
                         };
-                        silent::change(
-                            identity,
-                            app.stored_channels,
-                            app.stored_balance.as_ref(),
-                            edit,
-                        )?;
+                        silent::change(app, identity, edit)?;
                     }
                     say!(
-                        "{}  {word}  silent, so it starts that way when it plays",
-                        app.name
+                        "{}  {word}  silent, so it starts that way when it {}{}",
+                        app.shown(),
+                        app.verb(),
+                        app.lasting()
                     );
                 }
                 _ => {
                     if !dry_run {
                         for stream in &app.streams {
-                            conn.set_sink_input_mute(stream.index, mute)?;
+                            conn.set_stream_mute(app.kind, stream.index, mute)?;
                         }
                     }
-                    say!("{}  {word}", app.name);
+                    say!("{}  {word}", app.shown());
                 }
             },
         }

@@ -13,13 +13,17 @@ use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
 use anyhow::{Result, anyhow, bail};
+use pulseaudio::protocol::stream::StreamFlags;
 use pulseaudio::protocol::{
-    self, AuthParams, AuthReply, ChannelVolume, Command, CommandReply, CommandTag,
-    CreatePlaybackStreamReply, MoveStreamParams, PlaybackStreamParams, Props, ProtocolError,
-    PulseError, ServerInfo, SetClientNameReply, SetDeviceMuteParams, SetDeviceVolumeParams,
+    self, AuthParams, AuthReply, ChannelMap, ChannelVolume, ClientInfo, Command, CommandReply,
+    CommandTag, CreatePlaybackStreamReply, CreateRecordStreamReply, MoveStreamParams,
+    PlaybackStreamParams, Props, ProtocolError, PulseError, RecordStreamParams, SampleSpec,
+    ServerInfo, SetClientNameReply, SetDeviceMuteParams, SetDeviceVolumeParams,
     SetStreamMuteParams, SetStreamVolumeParams, SinkInfo, SinkInputInfo, SourceInfo,
-    SubscriptionMask, TagStructReader,
+    SourceOutputInfo, SubscriptionMask, TagStructReader,
 };
+
+use crate::mixer::Kind;
 
 /// How long the server gets to answer one command.
 const ANSWER_TIMEOUT: Duration = Duration::from_secs(5);
@@ -50,6 +54,24 @@ impl fmt::Display for Refused {
 }
 
 impl std::error::Error for Refused {}
+
+/// A stream an app has open. The server lists the ones that play and the ones
+/// that record apart, and this is what both have.
+pub struct OpenStream {
+    pub index: u32,
+    /// The output it plays on, or the input it records from.
+    pub device: u32,
+    pub props: Props,
+    pub levels: ChannelVolume,
+    pub muted: bool,
+    pub corked: bool,
+}
+
+/// A stream this program opened: its index, and the channel that closes it.
+pub struct OwnStream {
+    pub index: u32,
+    channel: u32,
+}
 
 pub struct Conn {
     sock: BufReader<UnixStream>,
@@ -103,8 +125,44 @@ impl Conn {
         self.ask(Command::GetSourceInfoList)
     }
 
-    pub fn sink_inputs(&mut self) -> Result<Vec<SinkInputInfo>> {
-        self.ask(Command::GetSinkInputInfoList)
+    /// The programs connected to the server.
+    pub fn clients(&mut self) -> Result<Vec<ClientInfo>> {
+        self.ask(Command::GetClientInfoList)
+    }
+
+    /// The streams that play, or for `Kind::Input` the ones that record.
+    pub fn streams(&mut self, kind: Kind) -> Result<Vec<OpenStream>> {
+        Ok(match kind {
+            Kind::Output => {
+                let playing: Vec<SinkInputInfo> = self.ask(Command::GetSinkInputInfoList)?;
+                playing
+                    .into_iter()
+                    .map(|stream| OpenStream {
+                        index: stream.index,
+                        device: stream.sink_index,
+                        props: stream.props,
+                        levels: stream.cvolume,
+                        muted: stream.muted,
+                        corked: stream.corked,
+                    })
+                    .collect()
+            }
+            Kind::Input => {
+                let recording: Vec<SourceOutputInfo> =
+                    self.ask(Command::GetSourceOutputInfoList)?;
+                recording
+                    .into_iter()
+                    .map(|stream| OpenStream {
+                        index: stream.index,
+                        device: stream.source_index,
+                        props: stream.props,
+                        levels: stream.cvolume,
+                        muted: stream.muted,
+                        corked: stream.corked,
+                    })
+                    .collect()
+            }
+        })
     }
 
     pub fn set_sink_volume(&mut self, index: u32, volume: ChannelVolume) -> Result<()> {
@@ -123,11 +181,17 @@ impl Conn {
         }))
     }
 
-    pub fn set_sink_input_volume(&mut self, index: u32, volume: ChannelVolume) -> Result<()> {
-        self.tell(Command::SetSinkInputVolume(SetStreamVolumeParams {
-            index,
-            volume,
-        }))
+    pub fn set_stream_volume(
+        &mut self,
+        kind: Kind,
+        index: u32,
+        volume: ChannelVolume,
+    ) -> Result<()> {
+        let params = SetStreamVolumeParams { index, volume };
+        self.tell(match kind {
+            Kind::Output => Command::SetSinkInputVolume(params),
+            Kind::Input => Command::SetSourceOutputVolume(params),
+        })
     }
 
     pub fn set_sink_mute(&mut self, index: u32, mute: bool) -> Result<()> {
@@ -146,11 +210,12 @@ impl Conn {
         }))
     }
 
-    pub fn set_sink_input_mute(&mut self, index: u32, mute: bool) -> Result<()> {
-        self.tell(Command::SetSinkInputMute(SetStreamMuteParams {
-            index,
-            mute,
-        }))
+    pub fn set_stream_mute(&mut self, kind: Kind, index: u32, mute: bool) -> Result<()> {
+        let params = SetStreamMuteParams { index, mute };
+        self.tell(match kind {
+            Kind::Output => Command::SetSinkInputMute(params),
+            Kind::Input => Command::SetSourceOutputMute(params),
+        })
     }
 
     pub fn set_default_sink(&mut self, name: &str) -> Result<()> {
@@ -161,26 +226,73 @@ impl Conn {
         self.tell(Command::SetDefaultSource(sendable(name)?))
     }
 
-    /// Moves a playback stream to the sink called `sink`. The server takes a
-    /// move to the default sink as "follow the default again".
-    pub fn move_sink_input(&mut self, index: u32, sink: &str) -> Result<()> {
-        self.tell(Command::MoveSinkInput(MoveStreamParams {
+    /// Moves a stream to the output called `device`, or for `Kind::Input` to
+    /// the input. The server takes a move to the default one as "follow the
+    /// default again".
+    pub fn move_stream(&mut self, kind: Kind, index: u32, device: &str) -> Result<()> {
+        let params = MoveStreamParams {
             index: Some(index),
             device_index: None,
-            device_name: Some(sendable(sink)?),
-        }))
+            device_name: Some(sendable(device)?),
+        };
+        self.tell(match kind {
+            Kind::Output => Command::MoveSinkInput(params),
+            Kind::Input => Command::MoveSourceOutput(params),
+        })
     }
 
-    pub fn open_stream(
+    /// Opens a stream that plays on the default output, or for `Kind::Input`
+    /// records from the default input. It is corked, so it exists and no sound
+    /// goes through it.
+    pub fn open_corked(
         &mut self,
-        params: PlaybackStreamParams,
-    ) -> Result<CreatePlaybackStreamReply> {
-        self.ask(Command::CreatePlaybackStream(params))
+        kind: Kind,
+        sample_spec: SampleSpec,
+        channel_map: ChannelMap,
+        props: Props,
+    ) -> Result<OwnStream> {
+        let flags = StreamFlags {
+            start_corked: true,
+            ..Default::default()
+        };
+        Ok(match kind {
+            Kind::Output => {
+                let opened: CreatePlaybackStreamReply =
+                    self.ask(Command::CreatePlaybackStream(PlaybackStreamParams {
+                        sample_spec,
+                        channel_map,
+                        props,
+                        flags,
+                        ..Default::default()
+                    }))?;
+                OwnStream {
+                    index: opened.stream_index,
+                    channel: opened.channel,
+                }
+            }
+            Kind::Input => {
+                let opened: CreateRecordStreamReply =
+                    self.ask(Command::CreateRecordStream(RecordStreamParams {
+                        sample_spec,
+                        channel_map,
+                        props,
+                        flags,
+                        ..Default::default()
+                    }))?;
+                OwnStream {
+                    index: opened.stream_index,
+                    channel: opened.channel,
+                }
+            }
+        })
     }
 
-    /// Closes the stream that `open_stream` answered with this `channel`.
-    pub fn close_stream(&mut self, channel: u32) -> Result<()> {
-        self.tell(Command::DeletePlaybackStream(channel))
+    /// Closes a stream `open_corked` opened for this `kind`.
+    pub fn close_stream(&mut self, kind: Kind, stream: &OwnStream) -> Result<()> {
+        self.tell(match kind {
+            Kind::Output => Command::DeletePlaybackStream(stream.channel),
+            Kind::Input => Command::DeleteRecordStream(stream.channel),
+        })
     }
 
     fn ask<T: CommandReply>(&mut self, command: Command) -> Result<T> {
@@ -201,14 +313,15 @@ impl Conn {
         Ok(seq)
     }
 
-    /// Waits until the server reports a change to a device, a playback stream
-    /// or a default, and returns whether one came before `limit` passed. After
+    /// Waits until the server reports a change to a device, a stream or a
+    /// default, and returns whether one came before `limit` passed. After
     /// the first change it stays for the rest of the burst.
     pub fn changed(&mut self, limit: Option<Duration>) -> Result<bool> {
         self.tell(Command::Subscribe(
             SubscriptionMask::SINK
                 | SubscriptionMask::SOURCE
                 | SubscriptionMask::SINK_INPUT
+                | SubscriptionMask::SOURCE_OUTPUT
                 | SubscriptionMask::SERVER,
         ))?;
         // A limit too long to add to the clock is no limit.

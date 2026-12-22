@@ -1,24 +1,45 @@
-//! The mixer as one picture: every output, input and app, and finding one by name.
+//! The mixer as one picture: every output, input, app and recorder, and finding
+//! one by name. A recorder is an app as it records: one that also plays is both.
 
 use std::collections::BTreeMap;
 use std::ffi::CStr;
+use std::os::unix::fs::MetadataExt;
+use std::path::Path;
 
 use anyhow::{Result, anyhow, bail};
 use pulseaudio::protocol::port_info::PortInfo;
 use pulseaudio::protocol::{ChannelMap, ChannelPosition, ChannelVolume};
-use serde::Serialize;
+use serde::ser::SerializeStruct;
+use serde::{Serialize, Serializer};
 
 use crate::balance::{self, Balance, Kept};
 use crate::bluez;
 use crate::chosen::{self, Chosen};
 use crate::presets::Presets;
-use crate::pulse::{self, Conn};
+use crate::pulse::{self, Conn, OpenStream};
 use crate::seen::Seen;
 use crate::stored::{self, Identity};
 use crate::volume;
 
-/// The property this program's own streams carry, so the mixer leaves them out.
+/// The property this program's own streams carry, and its connection when it
+/// goes by an app's name, so the mixer leaves them out.
 pub const OWN_STREAM: &str = "soundmeister.own";
+
+/// The property of a stream that only measures how loud a device is, as the
+/// level bar of a volume control does. It hears nothing anyone would mute.
+pub const METER: &str = "stream.monitor";
+
+/// The property of a stream that records what an output plays, as a screen
+/// recorder's does. Its default is that output, never an input.
+const OF_OUTPUT: &str = "stream.capture.sink";
+
+/// What the cpal library calls the app that uses it, before the number of the app's process.
+const CPAL: &str = "cpal-pulseaudio-";
+
+/// Linux gives no app a process number under this, so an app named after a
+/// lower one runs in a sandbox, which counts from 1 at every start and gives it
+/// the same number again.
+const FIRST_NUMBER: u32 = 300;
 
 /// What the sound server lists the role `Notification` as: it lists a role
 /// under PulseAudio's name for it, where WirePlumber goes by PipeWire's.
@@ -76,6 +97,9 @@ pub struct Device {
     /// The balance to move the device in, `None` for every channel at one level.
     #[serde(skip)]
     pub balance: Option<Balance>,
+    /// The balance its channels are in now, which while `levelled` is not `balance`.
+    #[serde(skip)]
+    pub now: Balance,
     /// What its balance is kept under.
     #[serde(skip)]
     pub route: String,
@@ -92,11 +116,13 @@ impl Device {
     }
 }
 
-/// One channel of a device and the level it is at.
+/// One channel of a device, the level it is at, and how loud that is next to
+/// the loudest channel, which is at 100.
 #[derive(Debug, Serialize)]
 pub struct Channel {
     pub name: String,
     pub volume: u32,
+    pub balance: u32,
 }
 
 /// An output or input as the sound server has it.
@@ -214,6 +240,7 @@ pub fn channels_line<'a>(
 #[serde(rename_all = "lowercase")]
 pub enum AppState {
     Playing,
+    Recording,
     Paused,
     Silent,
 }
@@ -222,6 +249,7 @@ impl AppState {
     pub fn word(self) -> &'static str {
         match self {
             AppState::Playing => "playing",
+            AppState::Recording => "recording",
             AppState::Paused => "paused",
             AppState::Silent => "silent",
         }
@@ -233,38 +261,93 @@ pub struct Stream {
     pub index: u32,
     /// The level of each channel, as the server counts it.
     pub levels: ChannelVolume,
+    /// Whether it records what an output plays.
+    pub of_output: bool,
 }
 
-#[derive(Debug, Serialize)]
+/// An app as it plays, or as it records.
+#[derive(Debug)]
 pub struct App {
+    /// `Output` for an app as it plays, `Input` for one as it records.
+    pub kind: Kind,
     /// `<property>:<value>`, which names the app exactly.
     pub id: String,
-    /// The value alone, or `id` when two apps share the value.
+    /// The value alone, the program's name where cpal made the value up, or `id` when two apps share it.
     pub name: String,
     pub state: AppState,
     /// `None` when the app is silent and WirePlumber stored no volume for it.
     pub volume: Option<u32>,
     pub muted: bool,
-    /// The label of the output it plays on, `None` while silent.
-    pub output: Option<String>,
-    #[serde(skip)]
+    /// The label of the output it plays on or the input it records from, `None` while silent.
+    pub device: Option<String>,
+    /// The node name of that device, which tells two with one label apart.
+    pub device_name: Option<String>,
     pub identity: Option<Identity>,
     /// Its open streams, none while silent.
-    #[serde(skip)]
     pub streams: Vec<Stream>,
     /// How many channels WirePlumber stored for it while silent, and the
     /// balance they are in when they are not level.
-    #[serde(skip)]
     pub stored_channels: usize,
-    #[serde(skip)]
     pub stored_balance: Option<Balance>,
+}
+
+impl App {
+    /// The name people read for this, which as an argument reaches it. A
+    /// recorder carries its prefix, since a bare name is the app as it plays.
+    pub fn shown(&self) -> String {
+        match self.kind {
+            Kind::Output => self.name.clone(),
+            Kind::Input => format!("{RECORDER}{}", self.name),
+        }
+    }
+
+    /// What it does with a stream open.
+    pub fn verb(&self) -> &'static str {
+        match self.kind {
+            Kind::Output => "plays",
+            Kind::Input => "records",
+        }
+    }
+
+    /// How long a change made while it is silent lasts, to end the line that
+    /// says so. Nothing for most apps, which keep it.
+    pub fn lasting(&self) -> &'static str {
+        let number = self.identity.as_ref().and_then(|it| cpal_number(&it.value));
+        if number.is_some_and(|number| number >= FIRST_NUMBER) {
+            ", until it restarts under another name"
+        } else {
+            ""
+        }
+    }
+}
+
+impl Serialize for App {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        let mut app = serializer.serialize_struct("App", 7)?;
+        app.serialize_field("id", &self.id)?;
+        app.serialize_field("name", &self.name)?;
+        app.serialize_field("state", &self.state)?;
+        app.serialize_field("volume", &self.volume)?;
+        app.serialize_field("muted", &self.muted)?;
+        // `output` for an app as it plays, `input` for one as it records.
+        app.serialize_field(self.kind.word(), &self.device)?;
+        let name = match self.kind {
+            Kind::Output => "output_name",
+            Kind::Input => "input_name",
+        };
+        app.serialize_field(name, &self.device_name)?;
+        app.end()
+    }
 }
 
 #[derive(Debug, Serialize)]
 pub struct Mixer {
     pub outputs: Vec<Device>,
     pub inputs: Vec<Device>,
+    /// The apps that play, silent ones included.
     pub apps: Vec<App>,
+    /// The apps that record, silent ones included.
+    pub recorders: Vec<App>,
     /// The devices the user chose as default, connected or not.
     #[serde(skip)]
     pub chosen: Chosen,
@@ -284,22 +367,32 @@ impl Target<'_> {
     fn handle(&self) -> String {
         printable(&match self {
             Target::Device(device) => format!("{}:{}", device.kind.prefix(), device.name),
-            Target::App(app) => format!("app:{}", app.id),
+            Target::App(app) => match app.kind {
+                Kind::Output => format!("{APP}{}", app.id),
+                Kind::Input => format!("{RECORDER}{}", app.id),
+            },
         })
     }
 
     /// The name people read for this.
-    fn shown(&self) -> &str {
+    fn shown(&self) -> String {
         match self {
-            Target::Device(device) => &device.label,
-            Target::App(app) => &app.name,
+            Target::Device(device) => device.label.clone(),
+            Target::App(app) => app.shown(),
         }
     }
 
-    fn kind(&self) -> &'static str {
+    /// What this is, with its article.
+    pub fn kind(&self) -> &'static str {
         match self {
-            Target::Device(device) => device.kind.word(),
-            Target::App(_) => "app",
+            Target::Device(device) => match device.kind {
+                Kind::Output => "an output",
+                Kind::Input => "an input",
+            },
+            Target::App(app) => match app.kind {
+                Kind::Output => "an app",
+                Kind::Input => "a recorder",
+            },
         }
     }
 }
@@ -320,6 +413,7 @@ impl Mixer {
                 .filter(|node| node.kind == kind && !node.monitor)
                 .map(|node| {
                     let reading = kept.read(node);
+                    let now = reading.now(node.levels.channels().len());
                     Device {
                         name: node.name.clone(),
                         label: node.label.clone(),
@@ -332,9 +426,11 @@ impl Mixer {
                             .channels
                             .iter()
                             .zip(node.levels.channels())
-                            .map(|(name, level)| Channel {
+                            .zip(now.percents())
+                            .map(|((name, level), balance)| Channel {
                                 name: name.clone(),
                                 volume: volume::percent_of_one(*level),
+                                balance,
                             })
                             .collect(),
                         levelled: reading.levelled,
@@ -342,6 +438,7 @@ impl Mixer {
                         index: node.index,
                         levels: node.levels,
                         balance: reading.balance,
+                        now,
                         route: node.route.clone(),
                     }
                 })
@@ -416,107 +513,28 @@ impl Mixer {
                     index: u32::MAX,
                     levels: ChannelVolume::empty(),
                     balance: None,
+                    now: Balance::level(0),
                     route: String::new(),
                 });
             }
         }
 
-        let sink_labels: BTreeMap<u32, &str> = outputs
+        let clients: Vec<String> = conn
+            .clients()?
             .iter()
-            .filter(|device| device.connected)
-            .map(|device| (device.index, device.label.as_str()))
+            .filter(|client| pulse::prop(&client.props, OWN_STREAM).is_none())
+            .filter_map(|client| pulse::prop(&client.props, "application.name"))
             .collect();
-        let streams = conn.sink_inputs()?;
-        let mut open: BTreeMap<String, (Option<Identity>, Vec<_>)> = BTreeMap::new();
-        for stream in &streams {
-            if pulse::prop(&stream.props, OWN_STREAM).is_some() {
-                continue;
-            }
-            let identity = Identity::of(|key| {
-                let value = pulse::prop(&stream.props, key)?;
-                Some(if key == "media.role" && value == LISTED_NOTIFICATION {
-                    "Notification".to_string()
-                } else {
-                    value
-                })
-            });
-            let id = identity
-                .as_ref()
-                .map_or_else(|| format!("stream:{}", stream.index), Identity::id);
-            open.entry(id)
-                .or_insert((identity, Vec::new()))
-                .1
-                .push(stream);
-        }
-
-        let mut apps: Vec<App> = open
-            .into_iter()
-            .map(|(id, (identity, streams))| {
-                // What a playing stream has is what the app sounds like, so it speaks for the rest.
-                let lead = streams.iter().find(|s| !s.corked).unwrap_or(&streams[0]);
-                App {
-                    name: printable(identity.as_ref().map_or(&id, |identity| &identity.value)),
-                    id,
-                    state: if streams.iter().any(|s| !s.corked) {
-                        AppState::Playing
-                    } else {
-                        AppState::Paused
-                    },
-                    volume: Some(volume::percent_of(&lead.cvolume)),
-                    muted: lead.muted,
-                    output: sink_labels
-                        .get(&lead.sink_index)
-                        .map(|label| (*label).to_string()),
-                    identity,
-                    streams: streams
-                        .iter()
-                        .map(|s| Stream {
-                            index: s.index,
-                            levels: s.cvolume,
-                        })
-                        .collect(),
-                    stored_channels: 0,
-                    stored_balance: None,
-                }
-            })
-            .collect();
-
-        for entry in stored::playback() {
-            let is_open = apps
-                .iter()
-                .any(|app| app.identity.as_ref() == Some(&entry.identity));
-            if is_open || !entry.identity.openable() {
-                continue;
-            }
-            apps.push(App {
-                id: entry.identity.id(),
-                name: printable(&entry.identity.value),
-                state: AppState::Silent,
-                volume: entry.volume,
-                muted: entry.muted,
-                output: None,
-                identity: Some(entry.identity),
-                streams: Vec::new(),
-                stored_channels: entry.channels,
-                stored_balance: entry.balance,
-            });
-        }
-
-        let mut shared: BTreeMap<String, usize> = BTreeMap::new();
-        for app in &apps {
-            *shared.entry(app.name.to_lowercase()).or_default() += 1;
-        }
-        for app in &mut apps {
-            if shared[&app.name.to_lowercase()] > 1 {
-                app.name = printable(&app.id);
-            }
-        }
-        apps.sort_by_key(|app| (app.state, app.name.to_lowercase()));
+        let mut apps = |kind: Kind| -> Result<Vec<App>> {
+            Ok(apps_of(kind, &nodes, &conn.streams(kind)?, &clients))
+        };
+        let (apps, recorders) = (apps(Kind::Output)?, apps(Kind::Input)?);
 
         Ok(Mixer {
             outputs,
             inputs,
             apps,
+            recorders,
             chosen,
             unnamed,
         })
@@ -536,7 +554,7 @@ impl Mixer {
 
     /// What `query` names, of any kind.
     pub fn find(&self, query: &str) -> Result<Target<'_>> {
-        self.one(query, "app, output or input", Some)
+        self.one(query, "app, recorder, output or input", Some)
     }
 
     /// The device `query` names, of this `kind` when one is given.
@@ -548,17 +566,19 @@ impl Mixer {
         })
     }
 
-    /// The app `query` names.
+    /// The app or recorder `query` names.
     pub fn app(&self, query: &str) -> Result<&App> {
-        self.one(query, "app", |target| match target {
+        self.one(query, "app or recorder", |target| match target {
             Target::App(app) => Some(app),
             Target::Device(_) => None,
         })
     }
 
     /// The one thing `query` names among those `pick` takes, which `wanted`
-    /// puts in words. `out` and `in` are the defaults, and `out:`, `in:` and
-    /// `app:` before a name narrow it to one kind.
+    /// puts in words. `out` and `in` are the defaults, and `out:`, `in:`,
+    /// `app:` and `rec:` before a name narrow it to one kind. A recorder is
+    /// only reached that way: an app that plays and records has one name for
+    /// both, and the bare name is the app as it plays.
     fn one<'a, T: Copy>(
         &'a self,
         query: &str,
@@ -571,7 +591,8 @@ impl Mixer {
             _ => [
                 ("out:", Scope::Device(Kind::Output)),
                 ("in:", Scope::Device(Kind::Input)),
-                ("app:", Scope::App),
+                (APP, Scope::App),
+                (RECORDER, Scope::Recorder),
             ]
             .into_iter()
             .find_map(|(prefix, scope)| Some((Some(scope), query.strip_prefix(prefix)?)))
@@ -611,6 +632,14 @@ impl Mixer {
                 all.push((Target::App(app), fit));
             }
         }
+        let recorders: Vec<(Target<'a>, Fit)> = self
+            .recorders
+            .iter()
+            .filter_map(|app| Some((Target::App(app), fit(asked, &app.id, &app.name)?)))
+            .collect();
+        if only == Some(Scope::Recorder) {
+            all.extend(&recorders);
+        }
 
         let taken: Vec<(T, Target<'a>, Fit)> = all
             .iter()
@@ -620,10 +649,13 @@ impl Mixer {
             // It may still name something, of a kind this does not take.
             if let Some((other, _)) = all.iter().min_by_key(|(_, fit)| *fit) {
                 bail!(
-                    "`{}` is an {}, and this takes an {wanted}",
+                    "`{}` is {}, and this takes an {wanted}",
                     other.shown(),
                     other.kind()
                 );
+            }
+            if only.is_none() && recorders.iter().any(|(target, _)| pick(*target).is_some()) {
+                bail!("`{query}` only records: write `{RECORDER}{query}`");
             }
             bail!(
                 "no {wanted} is called `{query}`: `{} list` prints every name",
@@ -640,14 +672,17 @@ impl Mixer {
                     .map(|(_, target, _)| target.handle().chars().count())
                     .max()
                     .unwrap_or(0);
-                // An app's handle already ends in its name, so only a device gets its label beside it.
+                // A handle that does not end in the name `list` prints gets that name beside it.
                 let lines: Vec<String> = several
                     .iter()
-                    .map(|(_, target, _)| match target {
-                        Target::Device(device) => {
-                            format!("  {:width$}   {}", target.handle(), device.label)
+                    .map(|(_, target, _)| {
+                        let handle = target.handle();
+                        match target {
+                            Target::App(app) if handle.ends_with(&app.name) => {
+                                format!("  {handle}")
+                            }
+                            _ => format!("  {handle:width$}   {}", target.shown()),
                         }
-                        Target::App(_) => format!("  {}", target.handle()),
                     })
                     .collect();
                 bail!(
@@ -700,11 +735,150 @@ pub fn printable(text: &str) -> String {
         .collect()
 }
 
+/// What goes before a name to say an app as it plays is meant, or one as it records.
+const APP: &str = "app:";
+const RECORDER: &str = "rec:";
+
 /// What a prefix on an argument narrows it to.
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Scope {
     Device(Kind),
     App,
+    Recorder,
+}
+
+/// The process number in a name the cpal library made up, `None` for any other name.
+fn cpal_number(name: &str) -> Option<u32> {
+    name.strip_prefix(CPAL)?.parse().ok()
+}
+
+/// The program behind a name the cpal library made up, `None` for any other
+/// name. The number in it is a process, and only tells which one while a client
+/// of that name is connected: later the same number can be another program's.
+fn cpal_program(name: &str, clients: &[String]) -> Option<String> {
+    let number = cpal_number(name)?;
+    if !clients.iter().any(|client| client == name) {
+        return None;
+    }
+    let process = Path::new("/proc").join(number.to_string());
+    let owner = |path: &Path| Some(std::fs::metadata(path).ok()?.uid());
+    // An app in a sandbox counts its processes apart, so its number is mostly a system process out here.
+    if owner(&process)? != owner(Path::new("/proc/self"))? {
+        return None;
+    }
+    let program = std::fs::read_to_string(process.join("comm")).ok()?;
+    Some(program.trim_end().to_string()).filter(|program| !program.is_empty())
+}
+
+/// Every app as it plays, or for `Kind::Input` as it records: the ones with one
+/// of `streams` open, then the silent ones WirePlumber remembers. `clients` is
+/// the name of each program connected.
+fn apps_of(kind: Kind, nodes: &[Node], streams: &[OpenStream], clients: &[String]) -> Vec<App> {
+    let name_of =
+        |value: &str| printable(&cpal_program(value, clients).unwrap_or_else(|| value.to_string()));
+    let devices: BTreeMap<u32, &Node> = nodes
+        .iter()
+        .filter(|node| node.kind == kind)
+        .map(|node| (node.index, node))
+        .collect();
+    let of_output =
+        |stream: &OpenStream| pulse::prop(&stream.props, OF_OUTPUT).as_deref() == Some("true");
+    let mut open: BTreeMap<String, (Option<Identity>, Vec<_>)> = BTreeMap::new();
+    for stream in streams {
+        if pulse::prop(&stream.props, OWN_STREAM).is_some()
+            || pulse::prop(&stream.props, METER).as_deref() == Some("true")
+        {
+            continue;
+        }
+        let identity = Identity::of(|key| {
+            let value = pulse::prop(&stream.props, key)?;
+            Some(if key == "media.role" && value == LISTED_NOTIFICATION {
+                "Notification".to_string()
+            } else {
+                value
+            })
+        });
+        let id = identity
+            .as_ref()
+            .map_or_else(|| format!("stream:{}", stream.index), Identity::id);
+        open.entry(id)
+            .or_insert((identity, Vec::new()))
+            .1
+            .push(stream);
+    }
+
+    let mut apps: Vec<App> = open
+        .into_iter()
+        .map(|(id, (identity, streams))| {
+            // What a running stream has is what the app sounds like, so it speaks for
+            // the rest, and one on a microphone before one that records an output.
+            let lead = streams
+                .iter()
+                .min_by_key(|s| (s.corked, of_output(s)))
+                .unwrap_or(&streams[0]);
+            let device = devices.get(&lead.device);
+            App {
+                kind,
+                name: name_of(identity.as_ref().map_or(&id, |identity| &identity.value)),
+                id,
+                state: match kind {
+                    _ if lead.corked => AppState::Paused,
+                    Kind::Output => AppState::Playing,
+                    Kind::Input => AppState::Recording,
+                },
+                volume: Some(volume::percent_of(&lead.levels)),
+                muted: lead.muted,
+                device: device.map(|node| node.label.clone()),
+                device_name: device.map(|node| node.name.clone()),
+                identity,
+                streams: streams
+                    .iter()
+                    .map(|s| Stream {
+                        index: s.index,
+                        levels: s.levels,
+                        of_output: of_output(s),
+                    })
+                    .collect(),
+                stored_channels: 0,
+                stored_balance: None,
+            }
+        })
+        .collect();
+
+    for entry in stored::streams(kind) {
+        let is_open = apps
+            .iter()
+            .any(|app| app.identity.as_ref() == Some(&entry.identity));
+        if is_open || !entry.identity.openable() {
+            continue;
+        }
+        apps.push(App {
+            kind,
+            id: entry.identity.id(),
+            name: name_of(&entry.identity.value),
+            state: AppState::Silent,
+            volume: entry.volume,
+            muted: entry.muted,
+            device: None,
+            device_name: None,
+            identity: Some(entry.identity),
+            streams: Vec::new(),
+            stored_channels: entry.channels,
+            stored_balance: entry.balance,
+        });
+    }
+
+    let mut shared: BTreeMap<String, usize> = BTreeMap::new();
+    for app in &apps {
+        *shared.entry(app.name.to_lowercase()).or_default() += 1;
+    }
+    for app in &mut apps {
+        if shared[&app.name.to_lowercase()] > 1 {
+            app.name = printable(&app.id);
+        }
+    }
+    apps.sort_by_key(|app| (app.state, app.name.to_lowercase()));
+    apps
 }
 
 fn text(name: &CStr) -> String {
@@ -730,6 +904,7 @@ mod tests {
             index: 0,
             levels: ChannelVolume::empty(),
             balance: None,
+            now: Balance::level(0),
             route: String::new(),
         }
     }
@@ -737,12 +912,14 @@ mod tests {
     /// A silent app called `name`, filed under its `application.name`.
     fn app(name: &str) -> App {
         App {
+            kind: Kind::Output,
             id: format!("application.name:{name}"),
             name: name.to_string(),
             state: AppState::Silent,
             volume: None,
             muted: false,
-            output: None,
+            device: None,
+            device_name: None,
             identity: None,
             streams: Vec::new(),
             stored_channels: 0,
@@ -755,6 +932,7 @@ mod tests {
             outputs,
             inputs,
             apps,
+            recorders: Vec::new(),
             chosen: Chosen::default(),
             unnamed: Vec::new(),
         }
@@ -919,6 +1097,34 @@ mod tests {
         assert_eq!(
             reached(&shared, "app:Headset").as_deref(),
             Some("app:application.name:Headset")
+        );
+    }
+
+    #[test]
+    fn an_app_as_it_records_is_only_reached_with_rec_before_its_name() {
+        let records = |name| App {
+            kind: Kind::Input,
+            ..app(name)
+        };
+        let desk = Mixer {
+            recorders: vec![records("call"), records("dictation")],
+            ..mixer(Vec::new(), Vec::new(), vec![app("call")])
+        };
+        assert_eq!(
+            reached(&desk, "call").as_deref(),
+            Some("app:application.name:call")
+        );
+        assert_eq!(
+            reached(&desk, "rec:call").as_deref(),
+            Some("rec:application.name:call")
+        );
+        // It plays nothing, so without `rec:` there is no such thing, whole name or part of it.
+        for query in ["dictation", "dict", "app:dictation"] {
+            assert_eq!(reached(&desk, query), None, "`{query}` reached a recorder");
+        }
+        assert_eq!(
+            reached(&desk, "rec:dict").as_deref(),
+            Some("rec:application.name:dictation")
         );
     }
 

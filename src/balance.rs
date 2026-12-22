@@ -20,7 +20,7 @@ use serde::{Deserialize, Serialize};
 use crate::files;
 use crate::mixer::{self, Kind, Node};
 use crate::pulse::Conn;
-use crate::volume;
+use crate::volume::{self, Change};
 
 /// The share of a channel that is as loud as the loudest.
 const WHOLE: u32 = 1000;
@@ -68,6 +68,47 @@ impl Balance {
             share.clamp(0.0, f64::from(WHOLE)) as u32
         };
         Some(Balance(gains.iter().map(|gain| share(*gain)).collect()))
+    }
+
+    /// The balance of `channels` that are all at one level.
+    pub fn level(channels: usize) -> Self {
+        Balance(vec![WHOLE; channels])
+    }
+
+    /// How loud each channel is next to the loudest, which shows as 100.
+    pub fn percents(&self) -> Vec<u32> {
+        self.0
+            .iter()
+            .map(|share| (share * 100 + WHOLE / 2) / WHOLE)
+            .collect()
+    }
+
+    /// The balance that `changes` to what each channel shows leave. Only how
+    /// the channels compare counts, so the loudest is the whole again. `None`
+    /// when they leave no channel to hear.
+    pub fn changed(&self, changes: &[Change]) -> Option<Self> {
+        let wanted: Vec<u32> = self
+            .0
+            .iter()
+            .zip(self.percents())
+            .zip(changes)
+            .map(|((share, shown), change)| {
+                let new = change.from(shown);
+                // What shows only rounds a share, so a channel left where it shows keeps the share it has.
+                if new == shown {
+                    *share
+                } else {
+                    new * WHOLE / 100
+                }
+            })
+            .collect();
+        let top = wanted.iter().copied().max().filter(|top| *top > 0)?;
+        Some(Balance(
+            wanted
+                .iter()
+                .map(|share| (share * WHOLE + top / 2) / top)
+                .collect(),
+        ))
     }
 
     /// Whether every channel is as loud as the loudest.
@@ -119,6 +160,33 @@ pub fn moved(levels: &ChannelVolume, percent: u32) -> ChannelVolume {
     }
 }
 
+/// The balance a device goes from and to, or the one it stays in: `balance 90:100`
+/// for two channels, and each by its name where there are more. The word is there
+/// because the numbers stand next to a volume.
+pub fn line<'a>(names: impl IntoIterator<Item = &'a str>, old: &Balance, new: &Balance) -> String {
+    let (old, new) = (old.percents(), new.percents());
+    let step = |old: String, new: String| {
+        if old == new {
+            new
+        } else {
+            format!("{old} → {new}")
+        }
+    };
+    if new.len() <= 2 {
+        let written = |shares: &[u32]| {
+            let shares: Vec<String> = shares.iter().map(u32::to_string).collect();
+            shares.join(":")
+        };
+        return format!("balance {}", step(written(&old), written(&new)));
+    }
+    let parts: Vec<String> = names
+        .into_iter()
+        .zip(old.iter().zip(&new))
+        .map(|(name, (old, new))| format!("{name} {}", step(old.to_string(), new.to_string())))
+        .collect();
+    format!("balance {}", parts.join(" · "))
+}
+
 /// What the levels of a device say, next to the balance kept for it.
 pub struct Reading {
     /// The balance to move the device in: the one its levels are in, or the
@@ -129,6 +197,16 @@ pub struct Reading {
     pub levelled: bool,
     /// Whether `balance` is one the levels tell and not the one kept.
     pub new: bool,
+}
+
+impl Reading {
+    /// The balance the `channels` are in now, which while `levelled` is not the one kept.
+    pub fn now(&self, channels: usize) -> Balance {
+        match &self.balance {
+            Some(balance) if !self.levelled => balance.clone(),
+            _ => Balance::level(channels),
+        }
+    }
 }
 
 /// Reads `levels` next to the balance `kept` for the device they are the levels of.
@@ -304,6 +382,7 @@ fn path() -> Option<PathBuf> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::volume::Changes;
 
     /// Channels at these percentages.
     fn levels(percents: &[u32]) -> ChannelVolume {
@@ -333,6 +412,31 @@ mod tests {
         assert_eq!(shown(&moved(&levels(&[30, 60]), 80)), [40, 80]);
         assert_eq!(shown(&moved(&levels(&[90, 45, 90]), 30)), [30, 15, 30]);
         assert_eq!(shown(&moved(&levels(&[50, 50]), 20)), [20, 20]);
+    }
+
+    #[test]
+    fn a_balance_is_how_the_channels_compare_with_the_loudest_at_100() {
+        // What a device whose channels are level shows once it is set to `text`.
+        let set = |text: &str| {
+            let changes = match text.parse() {
+                Ok(Changes::Balance(changes)) => changes,
+                other => panic!("`{text}` is read as {other:?}"),
+            };
+            let new = Balance::level(changes.len()).changed(&changes);
+            new.map(|balance| balance.percents())
+        };
+        assert_eq!(set("90:100"), Some(vec![90, 100]));
+        assert_eq!(set("45:50"), Some(vec![90, 100]));
+        assert_eq!(set("90:45"), Some(vec![100, 50]));
+        assert_eq!(
+            set("50:50:50:50:25:10"),
+            Some(vec![100, 100, 100, 100, 50, 20])
+        );
+        assert_eq!(
+            set("0:0"),
+            None,
+            "a balance with no channel to hear was taken"
+        );
     }
 
     #[test]

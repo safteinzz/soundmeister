@@ -1,4 +1,4 @@
-# The still of the balance: a volume for each channel, both moved together,
+# The still of the balance: one set, both channels moved together,
 # then another program putting them at one level and `rebalance` undoing that.
 #
 #   cd demo && ./render.sh balance
@@ -27,7 +27,7 @@ Enter
 Sleep 1.5s
 Show
 
-Type "soundmeister set out 54,60"
+Type "soundmeister set out 90:100"
 Enter
 Sleep 1.5s
 Type "soundmeister set out 70"

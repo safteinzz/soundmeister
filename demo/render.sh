@@ -18,7 +18,7 @@ ENGINE="$(command -v podman || command -v docker || true)"
 IMAGE=localhost/soundmeister-render
 
 TAPES=("$@")
-[ ${#TAPES[@]} -gt 0 ] || TAPES=(list presets balance)
+[ ${#TAPES[@]} -gt 0 ] || TAPES=(list recorders presets balance)
 
 (cd .. && cargo build --release)
 # The Dockerfile is the whole build context: nothing in this folder is copied in.

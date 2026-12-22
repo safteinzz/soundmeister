@@ -1,10 +1,10 @@
-//! `soundmeister list`: every output, input and app with its volume.
+//! `soundmeister list`: every output, input, app and recorder with its volume.
 
 use anyhow::Result;
 use colored::Colorize;
 
 use crate::balance;
-use crate::mixer::{self, App, AppState, Device, Mixer};
+use crate::mixer::{App, AppState, Device, Mixer};
 use crate::pulse::Conn;
 use crate::seen::Seen;
 
@@ -22,7 +22,13 @@ pub fn run(json: bool) -> Result<()> {
         .iter()
         .chain(&mixer.inputs)
         .map(|device| device.label.chars().count())
-        .chain(mixer.apps.iter().map(|app| app.name.chars().count()))
+        .chain(
+            mixer
+                .apps
+                .iter()
+                .chain(&mixer.recorders)
+                .map(|app| app.shown().chars().count()),
+        )
         .max()
         .unwrap_or(0);
 
@@ -31,13 +37,20 @@ pub fn run(json: bool) -> Result<()> {
     say!("\n{}", "Inputs".bold());
     devices(&mixer.inputs, width);
     say!("\n{}", "Apps".bold());
-    if mixer.apps.is_empty() {
+    apps(&mixer.apps, width);
+    say!("\n{}", "Recorders".bold());
+    apps(&mixer.recorders, width);
+    Ok(())
+}
+
+fn apps(apps: &[App], width: usize) {
+    if apps.is_empty() {
         say!("  {}", "none".dimmed());
     }
-    for app in &mixer.apps {
-        say!("{}", app_line(app, width).trim_end());
+    let states = apps.iter().map(|app| app.state.word().len()).max();
+    for app in apps {
+        say!("{}", app_line(app, width, states.unwrap_or(0)).trim_end());
     }
-    Ok(())
 }
 
 fn devices(devices: &[Device], width: usize) {
@@ -56,7 +69,7 @@ fn devices(devices: &[Device], width: usize) {
                 device.label,
                 level(Some(percent)),
                 muted(device.muted),
-                channels(device, percent)
+                balance_of(device)
             ),
             None => format!(
                 "{mark} {}  {}",
@@ -72,34 +85,30 @@ fn devices(devices: &[Device], width: usize) {
     }
 }
 
-/// `levelled`, or each channel of a device with its level where one is not
-/// at `percent`, the level of the loudest.
-fn channels(device: &Device, percent: u32) -> colored::ColoredString {
+/// `levelled`, or the balance of a device where it shows one channel under the loudest.
+fn balance_of(device: &Device) -> colored::ColoredString {
     if device.levelled {
         return "levelled".yellow();
     }
-    if device
-        .channels
-        .iter()
-        .all(|channel| channel.volume == percent)
-    {
+    if device.channels.iter().all(|channel| channel.balance == 100) {
         return "".normal();
     }
     let names = device.channels.iter().map(|channel| channel.name.as_str());
-    mixer::channels_line(names, &device.levels, &device.levels).dimmed()
+    balance::line(names, &device.now, &device.now).dimmed()
 }
 
-fn app_line(app: &App, width: usize) -> String {
+fn app_line(app: &App, width: usize, states: usize) -> String {
+    let state = format!("{:states$}", app.state.word());
     let state = match app.state {
-        AppState::Playing => format!("{:7}", app.state.word()).green(),
-        AppState::Paused | AppState::Silent => format!("{:7}", app.state.word()).dimmed(),
+        AppState::Playing | AppState::Recording => state.green(),
+        AppState::Paused | AppState::Silent => state.dimmed(),
     };
     format!(
         "  {:width$}  {}  {}  {state}  {}",
-        app.name,
+        app.shown(),
         level(app.volume),
         muted(app.muted),
-        app.output.as_deref().unwrap_or("")
+        app.device.as_deref().unwrap_or("")
     )
 }
 

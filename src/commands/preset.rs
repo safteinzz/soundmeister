@@ -188,7 +188,8 @@ fn is_active(preset: &Preset, mixer: &Mixer) -> bool {
 
 fn save(name: &str, output: Option<&str>, input: Option<&str>, dry_run: bool) -> Result<()> {
     presets::check_name(name)?;
-    let mut presets = Presets::load()?;
+    // A file that cannot be read is said on a dry run too.
+    Presets::load()?;
     let mixer = Mixer::read(&mut Conn::open()?)?;
     let pick = |kind: Kind, query: Option<&str>| -> Result<Option<Saved>> {
         let device = match query {
@@ -225,8 +226,10 @@ fn save(name: &str, output: Option<&str>, input: Option<&str>, dry_run: bool) ->
         .collect();
     // Written before it is said, so a failed write prints no preset.
     if !dry_run {
-        presets.by_name.insert(name.to_string(), preset);
-        presets.save()?;
+        Presets::change(|presets| {
+            presets.by_name.insert(name.to_string(), preset);
+            Ok(())
+        })?;
     }
     say!("{name}");
     for line in lines {
@@ -255,11 +258,13 @@ fn apply(name: &str, dry_run: bool) -> Result<()> {
 }
 
 fn rm(name: &str, dry_run: bool) -> Result<()> {
-    let mut presets = Presets::load()?;
-    presets.get(name)?;
+    Presets::load()?.get(name)?;
     if !dry_run {
-        presets.by_name.remove(name);
-        presets.save()?;
+        Presets::change(|presets| {
+            presets.get(name)?;
+            presets.by_name.remove(name);
+            Ok(())
+        })?;
     }
     say!("{name}  removed");
     Ok(())

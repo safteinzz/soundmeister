@@ -10,7 +10,7 @@ Set FontFamily "JetBrainsMono NF"
 Set Theme "Catppuccin Mocha"
 Set FontSize 15
 Set Width 1240
-Set Height 440
+Set Height 540
 Set Padding 20
 Set Framerate 24
 Set TypingSpeed 60ms

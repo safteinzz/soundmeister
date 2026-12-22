@@ -4,9 +4,10 @@
 # devices: every path is redirected into ./home, XDG variables included, and
 # the outputs, the input and the apps in the pictures are invented.
 #
-#   ./stage.sh up     build the staged home and start its sound server
-#   ./stage.sh shell  a shell where `soundmeister` is this build (what a tape records)
-#   ./stage.sh down   stop the sound server, then delete the stage
+#   ./stage.sh up        build the staged home and start its sound server
+#   ./stage.sh up call   the same, with the call recording
+#   ./stage.sh shell     a shell where `soundmeister` is this build (what a tape records)
+#   ./stage.sh down      stop the sound server, then delete the stage
 #
 # `up` only runs in the render container (./render.sh). A second sound server on
 # a machine that already has one is not something a picture is worth.
@@ -63,7 +64,8 @@ until_it_works() {
 
 in_a_container() { [ -f /run/.containerenv ] || [ -f /.dockerenv ]; }
 
-# What WirePlumber kept from earlier: the volume of each app, playing or not.
+# What WirePlumber kept from earlier: the volume of each app, playing or not,
+# and of each one that records.
 # A gain is the cube of the level a mixer shows: 0.064 is 40%.
 write_kept_volumes() {
   mkdir -p "$STAGE/.local/state/wireplumber"
@@ -73,6 +75,8 @@ Output/Audio:application.name:radio={"volume":1.000000, "mute":false, "channelVo
 Output/Audio:application.name:browser={"volume":1.000000, "mute":false, "channelVolumes":[0.343000, 0.343000], "channelMap":["FL", "FR"]}
 Output/Audio:application.name:call={"volume":1.000000, "mute":false, "channelVolumes":[1.000000, 1.000000], "channelMap":["FL", "FR"]}
 Output/Audio:application.name:game={"volume":1.000000, "mute":false, "channelVolumes":[0.166375, 0.166375], "channelMap":["FL", "FR"]}
+Input/Audio:application.name:call={"volume":1.000000, "mute":false, "channelVolumes":[1.000000, 1.000000], "channelMap":["FL", "FR"]}
+Input/Audio:application.name:recorder={"volume":1.000000, "mute":false, "channelVolumes":[0.729000, 0.729000], "channelMap":["FL", "FR"]}
 EOF
 }
 
@@ -122,14 +126,19 @@ device() {
 # once: this plays into it or records from it for a second, as an app the
 # stage already has, so the mixer lists nothing new.
 woken() {
-  local program="$1" name="$2"
-  shift 2
-  staged timeout 1 "$program" --client-name=radio --device="$name" --raw "$@" > /dev/null 2>&1 || true
+  local program="$1" client="$2" name="$3"
+  shift 3
+  staged timeout 1 "$program" --client-name="$client" --device="$name" --raw "$@" > /dev/null 2>&1 || true
 }
 
 # An app that plays silence, which a mixer lists like any other sound.
 app() {
   keep_running "$1" paplay --client-name="$1" --device=desk-speakers --raw /dev/zero
+}
+
+# An app that records the staged microphone and keeps nothing.
+recorder() {
+  keep_running "$1-records" parec --client-name="$1" --device=desk-microphone --raw /dev/null
 }
 
 up() {
@@ -163,8 +172,11 @@ up() {
 
   app radio
   app browser
-  woken paplay living-room-tv /dev/zero
-  woken parec desk-microphone
+  woken paplay radio living-room-tv /dev/zero
+  woken parec recorder desk-microphone
+  recorder recorder
+  # Only the recorders' picture has a call going on.
+  [ "${1:-}" != call ] || recorder call
   # WirePlumber hands each app its kept volume a moment after it appears.
   sleep 1.5
   staged soundmeister set out:desk-speakers 60 > /dev/null
@@ -296,8 +308,8 @@ open_shell() {
 }
 
 case "${1:-up}" in
-  up)    up ;;
+  up)    up "${2:-}" ;;
   shell) open_shell ;;
   down)  down_quiet; echo "torn down" ;;
-  *)     echo "usage: $0 [up|shell|down]" >&2; exit 2 ;;
+  *)     echo "usage: $0 [up [call]|shell|down]" >&2; exit 2 ;;
 esac

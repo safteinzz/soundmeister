@@ -3,7 +3,7 @@
 
 use anyhow::Result;
 
-use crate::balance::Kept;
+use crate::balance::{self, Kept};
 use crate::mixer::{self, Kind};
 use crate::pulse::Conn;
 use crate::volume;
@@ -16,6 +16,7 @@ pub fn run(dry_run: bool) -> Result<()> {
     // two goes back to the one read.
     for node in mixer::nodes(&mut conn)? {
         let reading = kept.read(&node);
+        let now = reading.now(node.channels.len());
         let (true, false, Some(balance)) = (reading.levelled, node.monitor, reading.balance) else {
             continue;
         };
@@ -27,11 +28,7 @@ pub fn run(dry_run: bool) -> Result<()> {
             }
         }
         let names = node.channels.iter().map(String::as_str);
-        say!(
-            "{}  {}",
-            node.label,
-            mixer::channels_line(names, &node.levels, &levels)
-        );
+        say!("{}  {}", node.label, balance::line(names, &now, &balance));
         any = true;
     }
     if !any {

@@ -1,4 +1,5 @@
-//! Volumes as the percentage a mixer shows, and the `<VOLUME>` argument.
+//! Volumes as the percentage a mixer shows, and the `<VOLUME>` argument, which
+//! can be a balance too.
 
 use std::str::FromStr;
 
@@ -7,6 +8,9 @@ use pulseaudio::protocol::{ChannelVolume, Volume};
 /// The highest percentage a volume is set to. 100 is the sound as its app
 /// sends it, and what is above amplifies it.
 pub const MAX_PERCENT: u32 = 150;
+
+/// What a balance shows for a channel as loud as the loudest.
+const WHOLE: u32 = 100;
 
 /// What the server counts as 100%.
 const NORM: u64 = 0x10000;
@@ -92,15 +96,40 @@ impl Change {
     }
 }
 
-/// A `<VOLUME>` argument: one change for the whole of a thing, or one for
-/// each of its channels with a comma between them.
+/// A `<VOLUME>` argument.
 #[derive(Clone, Debug)]
-pub struct Changes(pub Vec<Change>);
+pub enum Changes {
+    /// One change for the whole of a thing, or one for the volume of each of
+    /// its channels with a comma between them.
+    Volume(Vec<Change>),
+    /// How loud each channel is next to the others, with a colon between them.
+    Balance(Vec<Change>),
+}
+
+/// The channels of a balance, each a number up to that of a channel as loud as the loudest.
+fn balance(text: &str) -> Result<Changes, String> {
+    text.split(':')
+        .map(|part| match part.parse() {
+            Ok(Change::To(share)) if share > WHOLE => Err(()),
+            Ok(change) => Ok(change),
+            Err(_) => Err(()),
+        })
+        .collect::<Result<Vec<Change>, ()>>()
+        .map(Changes::Balance)
+        .map_err(|()| {
+            format!(
+                "`{text}` is not a balance: write a number from 0 to {WHOLE} for each channel, as `90:100`"
+            )
+        })
+}
 
 impl FromStr for Changes {
     type Err = String;
 
     fn from_str(text: &str) -> Result<Self, String> {
+        if text.contains(':') {
+            return balance(text);
+        }
         let parts: Vec<&str> = text.split(',').collect();
         if parts.len() > 1 && parts.iter().any(|part| part.is_empty()) {
             return Err(format!(
@@ -111,7 +140,7 @@ impl FromStr for Changes {
             .into_iter()
             .map(Change::from_str)
             .collect::<Result<Vec<Change>, String>>()
-            .map(Changes)
+            .map(Changes::Volume)
     }
 }
 
@@ -153,14 +182,10 @@ mod tests {
     /// The level `text` leaves each channel of a thing that has them all at
     /// `current`, `None` when it is refused.
     fn each_after(text: &str, current: u32) -> Option<Vec<u32>> {
-        let changes: Changes = text.parse().ok()?;
-        Some(
-            changes
-                .0
-                .iter()
-                .map(|change| change.from(current))
-                .collect(),
-        )
+        let Changes::Volume(changes) = text.parse().ok()? else {
+            return None;
+        };
+        Some(changes.iter().map(|change| change.from(current)).collect())
     }
 
     #[test]
